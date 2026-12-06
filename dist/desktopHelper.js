@@ -46,10 +46,56 @@ function cleanElement(raw) {
         out.inWeb = true;
     return out;
 }
+/** Reverse-DNS bundle IDs only: they travel in a space-separated request. */
+const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function cleanWindow(raw) {
+    if (typeof raw !== 'object' || raw === null)
+        return null;
+    const w = raw;
+    const nums = [w.id, w.pid, w.x, w.y, w.w, w.h, w.scale, w.displayId];
+    if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n)))
+        return null;
+    if (typeof w.bundleId !== 'string')
+        return null;
+    return {
+        id: w.id,
+        bundleId: w.bundleId,
+        pid: w.pid,
+        title: sanitizeLabel(typeof w.title === 'string' ? w.title : ''),
+        x: w.x, y: w.y, w: w.w, h: w.h,
+        scale: w.scale,
+        displayId: w.displayId,
+    };
+}
+function parseShotReply(reply) {
+    const parts = reply.split(' ');
+    const [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor] = parts.slice(0, 6).map(Number);
+    if (parts.length !== 7 || [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor].some((n) => !Number.isFinite(n))) {
+        throw new Error('Desktop helper returned an unparseable screenshot reply.');
+    }
+    return {
+        png: Buffer.from(parts[6], 'base64'),
+        frameId: frameId,
+        geometry: {
+            originX: originX, originY: originY,
+            logicalWidth: logicalWidth, logicalHeight: logicalHeight, scaleFactor: scaleFactor,
+        },
+    };
+}
 export function createDesktopHelper(t) {
     return {
         async displays() {
             return JSON.parse(await t.request('displays'));
+        },
+        async windows(bundleIds) {
+            const ids = bundleIds.filter((b) => BUNDLE_ID.test(b));
+            if (ids.length === 0)
+                return [];
+            const raw = JSON.parse(await t.request(`windows ${ids.join(',')}`));
+            return Array.isArray(raw) ? raw.map(cleanWindow).filter((w) => w !== null) : [];
+        },
+        async windowShot(windowId, tw, th, minMs, maxMs) {
+            return parseShotReply(await t.request(`wshot ${windowId} ${tw} ${th} ${minMs} ${maxMs}`));
         },
         async cursor() {
             const [x, y] = (await t.request('pos')).split(' ').map(Number);
@@ -59,20 +105,7 @@ export function createDesktopHelper(t) {
             return { x, y };
         },
         async shot(displayId, tw, th, minMs, maxMs) {
-            const reply = await t.request(`shot ${displayId} ${tw} ${th} ${minMs} ${maxMs}`);
-            const parts = reply.split(' ');
-            const [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor] = parts.slice(0, 6).map(Number);
-            if (parts.length !== 7 || [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor].some((n) => !Number.isFinite(n))) {
-                throw new Error('Desktop helper returned an unparseable screenshot reply.');
-            }
-            return {
-                png: Buffer.from(parts[6], 'base64'),
-                frameId: frameId,
-                geometry: {
-                    originX: originX, originY: originY,
-                    logicalWidth: logicalWidth, logicalHeight: logicalHeight, scaleFactor: scaleFactor,
-                },
-            };
+            return parseShotReply(await t.request(`shot ${displayId} ${tw} ${th} ${minMs} ${maxMs}`));
         },
         async zoom(frameId, region, ow, oh) {
             try {

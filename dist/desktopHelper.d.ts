@@ -34,8 +34,36 @@ export interface HelperShot {
         scaleFactor: number;
     };
 }
+/** One on-screen window, as the helper's `windows` request lists it. */
+export interface HelperWindow {
+    /** CGWindowID. */
+    id: number;
+    bundleId: string;
+    pid: number;
+    /** Sanitized: window titles are supplied by the app. */
+    title: string;
+    /** Frame in global logical points. */
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    /** Scale factor of the display under the window's centre. */
+    scale: number;
+    /** CGDirectDisplayID of that display. */
+    displayId: number;
+}
 export interface DesktopHelper {
     displays(): Promise<HelperDisplay[]>;
+    /**
+     * On-screen windows of these apps, front to back across all of them.
+     * Covered windows are listed; minimized ones and other Spaces' are not.
+     */
+    windows(bundleIds: readonly string[]): Promise<HelperWindow[]>;
+    /**
+     * One window on its own (windows covering it do not show), at tw x th.
+     * The reply's geometry is the window's frame at the moment of capture.
+     */
+    windowShot(windowId: number, tw: number, th: number, minMs: number, maxMs: number): Promise<HelperShot>;
     cursor(): Promise<{
         x: number;
         y: number;

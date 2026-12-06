@@ -58,6 +58,10 @@ export declare const BATCH_ACTION_ITEM_SCHEMA: {
             readonly maximum: 100;
             readonly description: "For key: repeat count.";
         };
+        readonly from_zoom: {
+            type: string;
+            description: string;
+        };
     };
     readonly required: readonly ["action"];
 };

@@ -8,7 +8,8 @@
  */
 import type { ScreenshotDims } from './coords.js';
 import type { AttachedDisplay } from './display.js';
-import type { DesktopHelper } from './desktopHelper.js';
+import type { DesktopHelper, HelperWindow } from './desktopHelper.js';
+import type { DisplayGeometry } from './coords.js';
 export interface CapturedScreenshot {
     /** PNG bytes at exactly targetWidth x targetHeight. */
     data: Buffer;
@@ -55,6 +56,24 @@ export interface CaptureOptions {
  * Never upscales: targetImageSize returns the input size when it already fits.
  */
 export declare function capture(display: AttachedDisplay, opts?: CaptureOptions, helper?: DesktopHelper | null, screencapture?: ScreencaptureFn): Promise<CapturedScreenshot>;
+/** The window being captured closed, was minimized, or left this Space. */
+export declare class WindowGoneError extends Error {
+    constructor(detail: string);
+}
+export interface CapturedWindow extends CapturedScreenshot {
+    /** The window's frame at capture time: what coordinates map onto. */
+    geometry: Required<DisplayGeometry>;
+}
+/** Target image size for a window of w x h points at this scale. */
+export declare function windowTargetSize(w: number, h: number, scale: number): [number, number];
+/**
+ * Capture one window on its own, at the API's target size for its frame.
+ *
+ * The frame is read from the reply, not trusted from the listing: when the
+ * window was resized between the two, the image is retaken once at the new
+ * size so the image's aspect matches the frame it maps onto.
+ */
+export declare function captureWindow(win: HelperWindow, helper: DesktopHelper, opts?: CaptureOptions): Promise<CapturedWindow>;
 /**
  * Higher-resolution view of a region of the last full screenshot, for reading
  * small text. Read-only: it does NOT change the coordinate basis, which stays

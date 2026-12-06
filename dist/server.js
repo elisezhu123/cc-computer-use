@@ -15,7 +15,8 @@ import { modelToLogical, logicalToModel, clampRegion, } from './coords.js';
 import * as input from './input.js';
 import { scrollAt, closeScrollHelper } from './scroll.js';
 import { chooseClickPoint, describeHit, snapEnabled } from './snap.js';
-import { capture, zoomRegion, DisplayChangedError } from './screen.js';
+import { capture, captureWindow, zoomRegion, DisplayChangedError, WindowGoneError } from './screen.js';
+import { decideAuto, pickWindow } from './target.js';
 import { pasteText, readClipboard, writeClipboard } from './clipboard.js';
 import { listInstalledApps, getFrontmostBundleId, resolveApp, activateApp, filterAppsForDescription, } from './apps.js';
 import { autoScreenshotEnabled, withAutoScreenshot, AUTO_SCREENSHOT_SETTLE, AUTO_SCREENSHOT_SETTLE_MS, } from './autoScreenshot.js';
@@ -28,19 +29,96 @@ async function helperFor(ctx) {
 function activeDisplay(ctx) {
     return (ctx.displays.find((d) => d.index === ctx.activeDisplayIndex) ?? ctx.displays[0]);
 }
+/** The area a screenshot maps onto, and the display when it is a display shot. */
+function basisOf(ctx, shot = ctx.lastScreenshot) {
+    if (shot?.basis?.window)
+        return { geometry: shot.basis.geometry, display: null, window: shot.basis.window };
+    const d = (shot?.basis?.displayIndex !== undefined && ctx.displays.find((x) => x.index === shot.basis.displayIndex)) ||
+        activeDisplay(ctx);
+    return { geometry: d.geometry, display: d, window: null };
+}
+/**
+ * A coordinate in screenshot pixels. With fromZoom it was read from the last
+ * zoom image and is mapped back, keeping the zoom's sub-pixel precision.
+ */
+export function screenCoord(coord, fromZoom, zoom) {
+    const [x, y] = [coord[0], coord[1]];
+    if (!fromZoom)
+        return [x, y];
+    if (!zoom) {
+        throw new Error('from_zoom needs a zoom of the current screenshot. Call zoom first, or drop from_zoom.');
+    }
+    if (x < 0 || y < 0 || x > zoom.width || y > zoom.height) {
+        throw new Error(`(${x}, ${y}) is outside the ${zoom.width}x${zoom.height} zoom image.`);
+    }
+    const [x0, y0, x1, y1] = zoom.region;
+    return [x0 + (x * (x1 - x0)) / zoom.width, y0 + (y * (y1 - y0)) / zoom.height];
+}
+/** A screenshot coordinate for a result line: whole pixels, or one decimal from a zoom. */
+function fmtCoord(c) {
+    return c.map((n) => (Number.isInteger(n) ? String(n) : n.toFixed(1))).join(', ');
+}
 /** Map model-space coords to cliclick logical points against the last screenshot. */
-export function toLogical(ctx, x, y) {
+export function toLogical(ctx, x, y, shot = ctx.lastScreenshot) {
     if (ctx.basisStale) {
         throw new Error('The display configuration changed since the last screenshot. Take a new screenshot before using coordinates.');
     }
-    const d = activeDisplay(ctx);
-    if (!d.isMain && d.geometry.originX === undefined) {
+    const { geometry, display: d } = basisOf(ctx, shot);
+    if (d && !d.isMain && d.geometry.originX === undefined) {
         // Geometry from system_profiler (no desktop helper) has no origin. Mapping
         // with (0, 0) would put this click on the main display instead.
         throw new Error(`Coordinates on the secondary display "${d.name}" need the desktop helper, which is not available ` +
             '(CU_NATIVE_HELPER=0, or it could not be compiled). Use switch_display to return to the main display.');
     }
-    return modelToLogical(x, y, ctx.lastScreenshot?.dims ?? null, d.geometry);
+    return modelToLogical(x, y, shot?.dims ?? null, geometry);
+}
+/**
+ * Before coordinates from a window screenshot are used: follow the window if
+ * it moved, refuse if it closed or was resized, and bring its app to the
+ * front - a click on a covered window would land on whatever covers it.
+ * Returns a sentence for the result, or ''.
+ */
+async function prepareWindowBasis(ctx, shot = ctx.lastScreenshot) {
+    const basis = shot?.basis;
+    const win = basis?.window;
+    if (!basis || !win)
+        return '';
+    const helper = await helperFor(ctx);
+    if (!helper)
+        return '';
+    const name = win.title ? `"${win.title}" (${win.bundleId})` : win.bundleId;
+    const now = (await listWindows(helper, [win.bundleId])).find((w) => w.id === win.id);
+    if (!now) {
+        throw new WindowGoneError(`The window ${name} from the last screenshot is gone (closed, minimized, or on another Space).`);
+    }
+    const g = basis.geometry;
+    if (Math.abs(now.w - g.logicalWidth) >= 1 || Math.abs(now.h - g.logicalHeight) >= 1) {
+        throw new WindowGoneError(`The window ${name} was resized since the last screenshot.`);
+    }
+    let note = '';
+    if (Math.abs(now.x - (g.originX ?? 0)) >= 1 || Math.abs(now.y - (g.originY ?? 0)) >= 1) {
+        g.originX = now.x;
+        g.originY = now.y;
+        note += ' The window had moved since the screenshot; the click followed it.';
+    }
+    const front = await (ctx.frontmost ?? getFrontmostBundleId)();
+    if (front !== win.bundleId && ctx.session.allowedBundleIds?.has(win.bundleId)) {
+        await (ctx.activate ?? activateApp)(win.bundleId);
+        await input.sleep(ACTIVATE_SETTLE_MS);
+        note += ` Brought ${win.bundleId} to the front first.`;
+    }
+    return note;
+}
+/** Time for an activated app's window to come forward before the click. */
+const ACTIVATE_SETTLE_MS = 150;
+/** The helper's window list; empty when it cannot list windows. */
+async function listWindows(helper, bundleIds) {
+    try {
+        return await helper.windows(bundleIds);
+    }
+    catch {
+        return [];
+    }
 }
 /** The single enforcement point for every input action. */
 async function guard(ctx, kind) {
@@ -59,13 +137,12 @@ const SNAP_RADIUS_PX = 6;
  * Without the helper, or when the lookup returns nothing, the point is used
  * as given and the note is empty.
  */
-export async function resolveClick(ctx, model, helper, frontmostBundleId) {
-    const d = activeDisplay(ctx);
-    const dims = ctx.lastScreenshot?.dims ?? null;
-    const point = toLogical(ctx, model[0], model[1]);
+export async function resolveClick(ctx, model, helper, frontmostBundleId, shot = ctx.lastScreenshot) {
+    const dims = shot?.dims ?? null;
+    const point = toLogical(ctx, model[0], model[1], shot);
     if (!helper)
         return { point, note: '', snappedTo: null };
-    const g = d.geometry;
+    const g = basisOf(ctx, shot).geometry;
     const radius = dims ? (SNAP_RADIUS_PX * g.logicalWidth) / dims.targetWidth : SNAP_RADIUS_PX;
     const hit = await helper.hit(point.x, point.y, radius);
     const choice = chooseClickPoint(point, hit, {
@@ -113,13 +190,67 @@ function errorResult(e) {
         content: [{ type: 'text', text: e instanceof Error ? e.message : String(e) }],
     };
 }
-// ── Screenshot ───────────────────────────────────────────────────────────────
-async function doScreenshot(ctx, saveToDisk, settle) {
-    if (ctx.session.allowedBundleIds === null) {
+async function doScreenshot(ctx, saveToDisk, settle, req = {}) {
+    const allowed = ctx.session.allowedBundleIds;
+    if (allowed === null) {
         throw new PolicyError('request_access has not been called yet. Call it before taking screenshots.', 'needs_access');
     }
-    const d = activeDisplay(ctx);
+    // Update the sticky target first, so a refused request changes nothing else.
+    const target = req.target?.trim().toLowerCase();
+    if (target && target !== 'display' && target !== 'auto') {
+        throw new Error(`target must be "auto" or "display", got "${req.target}".`);
+    }
+    const title = req.window?.trim() || undefined;
+    if (req.app?.trim()) {
+        const want = req.app.trim().toLowerCase();
+        const bundleId = [...allowed].find((b) => b.toLowerCase() === want) ?? (await resolveApp(req.app, ctx.installed));
+        if (!bundleId)
+            throw new Error(`Could not resolve "${req.app}" to an installed application.`);
+        if (!allowed.has(bundleId)) {
+            throw new PolicyError(`${bundleId} is not in this session's allowlist. Call request_access first.`, 'not_granted');
+        }
+        ctx.captureTarget = { bundleId, title };
+    }
+    else if (target) {
+        ctx.captureTarget = null;
+    }
+    else if (title) {
+        if (!ctx.captureTarget)
+            throw new Error('window needs app: name the app whose window to capture.');
+        ctx.captureTarget = { ...ctx.captureTarget, title };
+    }
     const helper = await helperFor(ctx);
+    let decision = null;
+    let fallbackNote = '';
+    if (target !== 'display') {
+        if (ctx.captureTarget && helper) {
+            const t = ctx.captureTarget;
+            const w = pickWindow(await listWindows(helper, [t.bundleId]), t);
+            if (!w) {
+                throw new Error(`${t.bundleId} has no visible window${t.title ? ` with "${t.title}" in its title` : ''} ` +
+                    '(not running, minimized, or on another Space). Call open_application first, ' +
+                    'or screenshot with target: "display" for the whole screen.');
+            }
+            decision = { kind: 'window', window: w, reason: 'the app you asked for' };
+        }
+        else if (ctx.captureTarget) {
+            fallbackNote = ' Capturing one window needs the desktop helper, which is not available, so this is the whole display.';
+        }
+        else if (helper) {
+            const frontmost = await (ctx.frontmost ?? getFrontmostBundleId)();
+            decision = decideAuto(await listWindows(helper, [...allowed]), frontmost, allowed);
+        }
+    }
+    if (decision?.kind === 'window') {
+        return await doWindowScreenshot(ctx, decision.window, decision.reason, helper, saveToDisk, settle);
+    }
+    if (decision?.kind === 'display' && decision.displayId !== null && !ctx.displayPinned) {
+        // Follow the frontmost granted app to the monitor it is on.
+        const on = ctx.displays.find((x) => x.displayId === decision.displayId);
+        if (on)
+            ctx.activeDisplayIndex = on.index;
+    }
+    const d = activeDisplay(ctx);
     let shot;
     try {
         shot = await capture(d, { settle, saveToDiskPath: saveToDisk ? `/tmp/cu-shot-${Date.now()}.png` : undefined }, helper);
@@ -132,34 +263,72 @@ async function doScreenshot(ctx, saveToDisk, settle) {
             ctx.displays = await detectDisplays(helper);
             ctx.activeDisplayIndex = (ctx.displays.find((x) => x.isMain) ?? ctx.displays[0]).index;
             ctx.lastScreenshot = null;
+            ctx.lastZoom = null;
             ctx.basisStale = true;
         }
         throw e;
     }
-    ctx.lastScreenshot = { png: shot.data, dims: shot.dims, frameId: shot.frameId };
+    ctx.lastScreenshot = {
+        png: shot.data,
+        dims: shot.dims,
+        frameId: shot.frameId,
+        basis: { geometry: { ...d.geometry }, displayIndex: d.index },
+    };
+    ctx.lastZoom = null;
     ctx.basisStale = false;
     const others = ctx.displays
         .filter((x) => x.index !== d.index)
         .map((x) => `${x.name} (index ${x.index})`)
         .join(', ');
-    const note = `${shot.dims.targetWidth}x${shot.dims.targetHeight} pixels on "${d.name}" (display ${d.index}). ` +
-        `All click coordinates are relative to an image of this size.` +
+    const note = `${shot.dims.targetWidth}x${shot.dims.targetHeight} pixels on "${d.name}" (display ${d.index})` +
+        (decision ? `, ${decision.reason}` : '') +
+        '. All click coordinates are relative to an image of this size.' +
         (others ? ` Other attached displays: ${others}. Use switch_display to capture one.` : '') +
+        (helper && target !== 'display' ? ' To capture only one app\'s window (sharper, and never covered by other windows), pass app.' : '') +
+        fallbackNote +
+        (shot.savedPath ? ` Saved to ${shot.savedPath}.` : '');
+    return textAndImage(note, shot.data);
+}
+async function doWindowScreenshot(ctx, win, reason, helper, saveToDisk, settle) {
+    const shot = await captureWindow(win, helper, {
+        settle,
+        saveToDiskPath: saveToDisk ? `/tmp/cu-shot-${Date.now()}.png` : undefined,
+    });
+    ctx.lastScreenshot = {
+        png: shot.data,
+        dims: shot.dims,
+        frameId: shot.frameId,
+        basis: { geometry: shot.geometry, window: { id: win.id, bundleId: win.bundleId, title: win.title } },
+    };
+    ctx.lastZoom = null;
+    ctx.basisStale = false;
+    const sticky = ctx.captureTarget?.bundleId === win.bundleId;
+    const name = win.title ? `the window "${win.title}" of ${win.bundleId}` : `the front window of ${win.bundleId}`;
+    const note = `${shot.dims.targetWidth}x${shot.dims.targetHeight} pixels: only ${name} (${reason}). ` +
+        'Other windows and the desktop are not in it, and neither are menus or popovers outside the window. ' +
+        `All click coordinates are relative to this image; a click brings ${win.bundleId} to the front first.` +
+        (sticky
+            ? ' Screenshots keep capturing this window until you pass target: "display" or another app.'
+            : ` Pass app: "${win.bundleId}" to keep capturing it, or target: "display" for the whole screen.`) +
         (shot.savedPath ? ` Saved to ${shot.savedPath}.` : '');
     return textAndImage(note, shot.data);
 }
 // ── Single actions ───────────────────────────────────────────────────────────
-async function doClick(ctx, button, count, coord, modifiers) {
+async function doClick(ctx, button, count, coord, modifiers, fromZoom = false) {
+    const c = screenCoord(coord, fromZoom, ctx.lastZoom);
+    const prep = await prepareWindowBasis(ctx);
     const frontmost = await guard(ctx, 'click');
     const mods = modifiers ? input.chordModifiers(modifiers) : [];
     if (button === 'middle' && mods.length > 0) {
         throw new PolicyError('Modifiers are not supported with middle_click. Use left_click with modifiers instead.', 'bad_request');
     }
     const helper = await helperFor(ctx);
-    const r = await resolveClick(ctx, [coord[0], coord[1]], helper, frontmost);
+    const r = await resolveClick(ctx, c, helper, frontmost);
     await input.moveAndClick(r.point.x, r.point.y, button, count, mods, helper);
     const what = button === 'middle' ? 'Middle-clicked' : `Clicked ${button}`;
-    return text(`${what}${count > 1 ? ` x${count}` : ''} at screenshot (${coord[0]}, ${coord[1]})${clickOutcome(r)}`);
+    return text(`${what}${count > 1 ? ` x${count}` : ''} at screenshot (${fmtCoord(c)})` +
+        (fromZoom ? ` [zoom (${fmtCoord(coord)})]` : '') +
+        `${clickOutcome(r)}${prep}`);
 }
 /** Above this length, pasting is much faster than cliclick typing each character. */
 const PASTE_THRESHOLD_CHARS = 200;
@@ -191,11 +360,13 @@ async function doType(ctx, value) {
     await input.typeText(value);
     return text(`Typed ${value.length} characters.`);
 }
-async function doScroll(ctx, coord, direction, amount) {
+async function doScroll(ctx, coord, direction, amount, fromZoom = false, shot = ctx.lastScreenshot, zoom = ctx.lastZoom, prepared = false) {
+    const c = screenCoord(coord, fromZoom, zoom);
+    const prep = prepared ? '' : await prepareWindowBasis(ctx, shot);
     await guard(ctx, 'scroll');
-    const p = toLogical(ctx, coord[0], coord[1]);
+    const p = toLogical(ctx, c[0], c[1], shot);
     await scrollAt(p.x, p.y, direction, amount);
-    return text(`Scrolled ${direction} by ${amount} ticks at screenshot (${coord[0]}, ${coord[1]}).`);
+    return text(`Scrolled ${direction} by ${amount} ticks at screenshot (${fmtCoord(c)}).${prep}`);
 }
 // ── Batch ────────────────────────────────────────────────────────────────────
 /**
@@ -207,15 +378,28 @@ async function doScroll(ctx, coord, direction, amount) {
  * one predictable unit, matching the official semantics.
  */
 async function doBatch(ctx, actions) {
-    const frozenDims = ctx.lastScreenshot?.dims ?? null;
+    // The basis every coordinate in this batch resolves against.
+    const frozen = ctx.lastScreenshot;
+    const frozenZoom = ctx.lastZoom;
     const results = [];
     let image = null;
+    const COORD_ACTIONS = new Set([
+        'left_click', 'right_click', 'double_click', 'triple_click', 'mouse_move', 'left_click_drag', 'scroll',
+    ]);
+    let prepared = false;
     for (let i = 0; i < actions.length; i++) {
         const a = actions[i];
         const action = String(a.action ?? '');
         const coord = a.coordinate;
+        const fz = a.from_zoom === true;
         try {
             let line;
+            // Once per batch, before its first coordinate: follow or raise the screenshot's window.
+            let prep = '';
+            if (!prepared && COORD_ACTIONS.has(action)) {
+                prepared = true;
+                prep = await prepareWindowBasis(ctx, frozen);
+            }
             switch (action) {
                 case 'left_click':
                 case 'right_click':
@@ -226,11 +410,12 @@ async function doBatch(ctx, actions) {
                     const frontmost = await guard(ctx, 'click');
                     if (!coord)
                         throw new Error(`${action} requires a coordinate.`);
+                    const c = screenCoord(coord, fz, frozenZoom);
                     const helper = await helperFor(ctx);
-                    const r = await resolveClick(ctx, [coord[0], coord[1]], helper, frontmost);
+                    const r = await resolveClick(ctx, c, helper, frontmost, frozen);
                     await input.moveAndClick(r.point.x, r.point.y, button, count, a.text ? input.chordModifiers(String(a.text)) : [], helper);
                     line =
-                        `${action} at (${coord.join(', ')})` +
+                        `${action} at (${fmtCoord(c)})` +
                             (r.snappedTo ? clickOutcome(r) : r.note ? `: ${r.note}` : '');
                     break;
                 }
@@ -238,9 +423,10 @@ async function doBatch(ctx, actions) {
                     await guard(ctx, 'click');
                     if (!coord)
                         throw new Error('mouse_move requires a coordinate.');
-                    const p = toLogical(ctx, coord[0], coord[1]);
+                    const c = screenCoord(coord, fz, frozenZoom);
+                    const p = toLogical(ctx, c[0], c[1], frozen);
                     await input.moveMouse(p.x, p.y, await helperFor(ctx));
-                    line = `mouse_move to (${coord.join(', ')})`;
+                    line = `mouse_move to (${fmtCoord(c)})`;
                     break;
                 }
                 case 'left_click_drag': {
@@ -248,10 +434,12 @@ async function doBatch(ctx, actions) {
                     if (!coord)
                         throw new Error('left_click_drag requires a coordinate (end point).');
                     const start = a.start_coordinate;
-                    const to = toLogical(ctx, coord[0], coord[1]);
-                    const from = start ? toLogical(ctx, start[0], start[1]) : null;
+                    const c = screenCoord(coord, fz, frozenZoom);
+                    const s0 = start ? screenCoord(start, fz, frozenZoom) : null;
+                    const to = toLogical(ctx, c[0], c[1], frozen);
+                    const from = s0 ? toLogical(ctx, s0[0], s0[1], frozen) : null;
                     await input.drag(from, to, await helperFor(ctx));
-                    line = `left_click_drag to (${coord.join(', ')})`;
+                    line = `left_click_drag to (${fmtCoord(c)})`;
                     break;
                 }
                 case 'type': {
@@ -277,7 +465,7 @@ async function doBatch(ctx, actions) {
                 case 'scroll': {
                     if (!coord)
                         throw new Error('scroll requires a coordinate.');
-                    line = firstText(await doScroll(ctx, coord, String(a.scroll_direction ?? 'down'), Number(a.scroll_amount ?? 1)));
+                    line = firstText(await doScroll(ctx, coord, String(a.scroll_direction ?? 'down'), Number(a.scroll_amount ?? 1), fz, frozen, frozenZoom, true));
                     break;
                 }
                 case 'wait': {
@@ -315,13 +503,15 @@ async function doBatch(ctx, actions) {
                 default:
                     throw new Error(`Unknown action "${action}". Valid actions: ${BATCH_ACTION_ITEM_SCHEMA.properties.action.enum.join(', ')}.`);
             }
-            results.push(`${i + 1}. ${line}`);
+            results.push(`${i + 1}. ${line}${prep}`);
         }
         catch (e) {
             // ctx.lastScreenshot is restored so the batch's coordinate basis is not
             // corrupted by a mid-batch screenshot when we bail out.
-            if (frozenDims && ctx.lastScreenshot)
-                ctx.lastScreenshot.dims = frozenDims;
+            // The model sees no image from a failed batch, so the pre-batch
+            // screenshot is still its basis.
+            ctx.lastScreenshot = frozen;
+            ctx.lastZoom = frozenZoom;
             const msg = e instanceof Error ? e.message : String(e);
             return {
                 isError: true,
@@ -335,8 +525,12 @@ async function doBatch(ctx, actions) {
             };
         }
     }
-    if (frozenDims && ctx.lastScreenshot)
-        ctx.lastScreenshot.dims = frozenDims;
+    if (!image) {
+        // No screenshot reached the model: keep its basis. (A mid-batch
+        // screenshot, when returned, is what the model sees and becomes the basis.)
+        ctx.lastScreenshot = frozen;
+        ctx.lastZoom = frozenZoom;
+    }
     const summary = `Completed all ${actions.length} actions:\n${results.join('\n')}`;
     if (image) {
         return { content: [{ type: 'text', text: summary }, { type: 'image', ...image }] };
@@ -418,11 +612,18 @@ async function dispatchAction(ctx, name, args) {
                     requestedNames: ctx.session.requestedNames,
                     grants: ctx.session.grants,
                     activeDisplay: { index: d.index, name: d.name, ...d.geometry },
-                    lastScreenshot: dims ?? null,
+                    captureTarget: ctx.captureTarget ?? null,
+                    lastScreenshot: dims
+                        ? { ...dims, window: ctx.lastScreenshot?.basis?.window ?? null }
+                        : null,
                 }, null, 2));
             }
             case 'screenshot':
-                return await doScreenshot(ctx, args.save_to_disk === true);
+                return await doScreenshot(ctx, args.save_to_disk === true, undefined, {
+                    app: typeof args.app === 'string' ? args.app : undefined,
+                    window: typeof args.window === 'string' ? args.window : undefined,
+                    target: typeof args.target === 'string' ? args.target : undefined,
+                });
             case 'zoom': {
                 const region = args.region;
                 if (!region || region.length !== 4)
@@ -431,9 +632,11 @@ async function dispatchAction(ctx, name, args) {
                     throw new Error('Take a screenshot before zooming.');
                 const clamped = clampRegion(region, ctx.lastScreenshot.dims);
                 const out = await zoomRegion(ctx.lastScreenshot.png, clamped, await helperFor(ctx), ctx.lastScreenshot.frameId);
+                ctx.lastZoom = { region: clamped, width: out.width, height: out.height };
                 const note = `Zoomed ${clamped[2] - clamped[0]}x${clamped[3] - clamped[1]} of screenshot space ` +
                     `(${clamped.join(', ')}) to ${out.width}x${out.height}. ` +
-                    'Click coordinates still refer to the full-screen screenshot, NOT this image.' +
+                    'Coordinates still refer to the full screenshot unless you pass from_zoom: true - then give the point as read ' +
+                    'from THIS image and it is mapped back precisely. Prefer that for small targets.' +
                     (args.save_to_disk === true ? ` Saved to /tmp/cu-zoom-${Date.now()}.png.` : '');
                 return {
                     content: [
@@ -447,7 +650,9 @@ async function dispatchAction(ctx, name, args) {
                 if (want.toLowerCase() === 'auto') {
                     const main = ctx.displays.find((d) => d.isMain) ?? ctx.displays[0];
                     ctx.activeDisplayIndex = main.index;
-                    return text(`Screenshots now capture the main display: "${main.name}" (${main.index}).`);
+                    ctx.displayPinned = false;
+                    ctx.captureTarget = null;
+                    return text(`Screenshots now capture the main display: "${main.name}" (${main.index}), or follow the frontmost granted app.`);
                 }
                 const numeric = Number(want);
                 const found = Number.isFinite(numeric)
@@ -457,36 +662,41 @@ async function dispatchAction(ctx, name, args) {
                     throw new Error(`No display matches "${want}". Attached: ${ctx.displays.map((d) => `${d.name} (${d.index})`).join(', ')}.`);
                 }
                 ctx.activeDisplayIndex = found.index;
+                ctx.displayPinned = true;
+                ctx.captureTarget = null;
                 return text(`Screenshots now capture "${found.name}" (${found.index}). Call screenshot to see it.`);
             }
             case 'cursor_position': {
                 const p = await input.getMousePosition(await helperFor(ctx));
-                const d = activeDisplay(ctx);
-                const inModel = logicalToModel(p.x, p.y, ctx.lastScreenshot?.dims ?? null, d.geometry);
+                const inModel = logicalToModel(p.x, p.y, ctx.lastScreenshot?.dims ?? null, basisOf(ctx).geometry);
                 return text(`Cursor at screenshot (${inModel.x}, ${inModel.y})` +
                     (ctx.lastScreenshot ? '' : ' - logical points, no screenshot taken yet') +
                     ` [logical (${p.x}, ${p.y})]`);
             }
-            case 'left_click': return await doClick(ctx, 'left', 1, reqCoord(args), String(args.text ?? ''));
-            case 'double_click': return await doClick(ctx, 'left', 2, reqCoord(args), String(args.text ?? ''));
-            case 'triple_click': return await doClick(ctx, 'left', 3, reqCoord(args), String(args.text ?? ''));
-            case 'right_click': return await doClick(ctx, 'right', 1, reqCoord(args), String(args.text ?? ''));
-            case 'middle_click': return await doClick(ctx, 'middle', 1, reqCoord(args), '');
+            case 'left_click': return await doClick(ctx, 'left', 1, reqCoord(args), String(args.text ?? ''), args.from_zoom === true);
+            case 'double_click': return await doClick(ctx, 'left', 2, reqCoord(args), String(args.text ?? ''), args.from_zoom === true);
+            case 'triple_click': return await doClick(ctx, 'left', 3, reqCoord(args), String(args.text ?? ''), args.from_zoom === true);
+            case 'right_click': return await doClick(ctx, 'right', 1, reqCoord(args), String(args.text ?? ''), args.from_zoom === true);
+            case 'middle_click': return await doClick(ctx, 'middle', 1, reqCoord(args), '', args.from_zoom === true);
             case 'mouse_move': {
+                const c = screenCoord(reqCoord(args), args.from_zoom === true, ctx.lastZoom);
+                const prep = await prepareWindowBasis(ctx);
                 await guard(ctx, 'click');
-                const c = reqCoord(args);
                 const p = toLogical(ctx, c[0], c[1]);
                 await input.moveMouse(p.x, p.y, await helperFor(ctx));
-                return text(`Moved to screenshot (${c[0]}, ${c[1]}) = logical (${p.x}, ${p.y}).`);
+                return text(`Moved to screenshot (${fmtCoord(c)}) = logical (${p.x}, ${p.y}).${prep}`);
             }
             case 'left_click_drag': {
-                await guard(ctx, 'click');
-                const c = reqCoord(args);
+                const fz = args.from_zoom === true;
+                const c = screenCoord(reqCoord(args), fz, ctx.lastZoom);
                 const start = args.start_coordinate;
+                const s0 = start ? screenCoord(start, fz, ctx.lastZoom) : null;
+                const prep = await prepareWindowBasis(ctx);
+                await guard(ctx, 'click');
                 const to = toLogical(ctx, c[0], c[1]);
-                const from = start ? toLogical(ctx, start[0], start[1]) : null;
+                const from = s0 ? toLogical(ctx, s0[0], s0[1]) : null;
                 await input.drag(from, to, await helperFor(ctx));
-                return text(`Dragged ${from ? `from logical (${from.x}, ${from.y}) ` : ''}to logical (${to.x}, ${to.y}).`);
+                return text(`Dragged ${from ? `from logical (${from.x}, ${from.y}) ` : ''}to logical (${to.x}, ${to.y}).${prep}`);
             }
             case 'left_mouse_down':
                 await guard(ctx, 'click');
@@ -514,7 +724,7 @@ async function dispatchAction(ctx, name, args) {
             }
             case 'scroll': {
                 const c = reqCoord(args);
-                return await doScroll(ctx, c, String(args.scroll_direction ?? 'down'), Number(args.scroll_amount ?? 1));
+                return await doScroll(ctx, c, String(args.scroll_direction ?? 'down'), Number(args.scroll_amount ?? 1), args.from_zoom === true);
             }
             case 'open_application': {
                 const want = String(args.app ?? '');
@@ -524,8 +734,12 @@ async function dispatchAction(ctx, name, args) {
                 if (ctx.session.allowedBundleIds === null || !ctx.session.allowedBundleIds.has(bundleId)) {
                     throw new PolicyError(`${bundleId} is not in this session's allowlist. Call request_access first.`, 'not_granted');
                 }
-                await activateApp(bundleId);
-                return text(`Brought ${bundleId} to the front.`);
+                await (ctx.activate ?? activateApp)(bundleId);
+                const dropped = ctx.captureTarget && ctx.captureTarget.bundleId !== bundleId;
+                if (dropped)
+                    ctx.captureTarget = null;
+                return text(`Brought ${bundleId} to the front.` +
+                    (dropped ? ' Screenshots no longer capture only the previous app\'s window.' : ''));
             }
             case 'read_clipboard': {
                 await guard(ctx, 'clipboard_read');

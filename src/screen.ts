@@ -16,7 +16,8 @@ import sharp from 'sharp';
 import { API_RESIZE_PARAMS, targetImageSize } from './imageResize.js';
 import type { ScreenshotDims } from './coords.js';
 import type { AttachedDisplay } from './display.js';
-import type { DesktopHelper } from './desktopHelper.js';
+import type { DesktopHelper, HelperShot, HelperWindow } from './desktopHelper.js';
+import type { DisplayGeometry } from './coords.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -130,6 +131,72 @@ export async function capture(
     savedPath = opts.saveToDiskPath;
   }
   return { data, dims, savedPath, frameId };
+}
+
+/** The window being captured closed, was minimized, or left this Space. */
+export class WindowGoneError extends Error {
+  constructor(detail: string) {
+    super(`${detail} Take a new screenshot before continuing.`);
+    this.name = 'WindowGoneError';
+  }
+}
+
+export interface CapturedWindow extends CapturedScreenshot {
+  /** The window's frame at capture time: what coordinates map onto. */
+  geometry: Required<DisplayGeometry>;
+}
+
+/** Target image size for a window of w x h points at this scale. */
+export function windowTargetSize(w: number, h: number, scale: number): [number, number] {
+  return targetImageSize(
+    Math.max(1, Math.round(w * scale)),
+    Math.max(1, Math.round(h * scale)),
+    API_RESIZE_PARAMS,
+  );
+}
+
+/**
+ * Capture one window on its own, at the API's target size for its frame.
+ *
+ * The frame is read from the reply, not trusted from the listing: when the
+ * window was resized between the two, the image is retaken once at the new
+ * size so the image's aspect matches the frame it maps onto.
+ */
+export async function captureWindow(
+  win: HelperWindow,
+  helper: DesktopHelper,
+  opts: CaptureOptions = {},
+): Promise<CapturedWindow> {
+  let [tw, th] = windowTargetSize(win.w, win.h, win.scale);
+  const take = async () => {
+    try {
+      return await helper.windowShot(win.id, tw, th, opts.settle?.minMs ?? 0, opts.settle?.maxMs ?? 0);
+    } catch (e) {
+      if (e instanceof Error && /no such window/.test(e.message)) {
+        throw new WindowGoneError(`The window "${win.title || win.bundleId}" is no longer on screen.`);
+      }
+      throw e;
+    }
+  };
+  let shot = await take();
+  const sized = (g: HelperShot['geometry']) => windowTargetSize(g.logicalWidth, g.logicalHeight, g.scaleFactor);
+  const [nw, nh] = sized(shot.geometry);
+  if (nw !== tw || nh !== th) {
+    [tw, th] = [nw, nh];
+    shot = await take();
+  }
+  let savedPath: string | undefined;
+  if (opts.saveToDiskPath) {
+    await writeFile(opts.saveToDiskPath, shot.png);
+    savedPath = opts.saveToDiskPath;
+  }
+  return {
+    data: shot.png,
+    dims: { targetWidth: tw, targetHeight: th },
+    frameId: shot.frameId,
+    savedPath,
+    geometry: { ...shot.geometry },
+  };
 }
 
 async function captureWithScreencapture(
