@@ -1,8 +1,7 @@
 # Dependencies
 node_modules/
 
-# Build output (regenerate with `npm run build`)
-dist/
+# Build output (dist is committed for direct GitHub installs)
 *.tsbuildinfo
 
 # Logs and temp files
