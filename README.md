@@ -58,6 +58,7 @@ AI 可以操作 macOS 上的软件和浏览器，也可以在浏览器里玩回�
 - **截对窗口**：
   - `screenshot` 传 `app`（如 `"Simulator"`）只截这个应用的窗口：被别的窗口挡住、在另一块屏上都能截到，而且画面更清晰；之后的截图（包括动作后的自动截图）一直截它，直到传 `target: "display"` 或换一个应用；
   - 不传参数时自动判断：前台应用已授权，就截它所在的那块屏（应用在副屏时自动跟过去）；前台是终端、桌面这类未授权的应用时，改截已授权应用最前面的窗口，不会再截到桌面；
+  - `"Simulator"` 按系统解析：有 Simulator.app 就用它，Xcode 27 起没有 Simulator.app，则指向 Device Hub；两个都装了时优先用正在运行的；
   - 在窗口截图上点击时，先把这个应用切到前台；窗口挪动过，点击跟着走；窗口被关掉或改了大小，就拒绝点击并要求重新截图。
 - **精度**：
   - 点击结果写明点中的控件，点错了当场就知道；
@@ -265,6 +266,7 @@ See [BACKGROUND.md](BACKGROUND.md) (Chinese) for the background modes and for ru
 - **The right window**:
   - `screenshot` with `app` (e.g. `"Simulator"`) captures only that app's window: covered by other windows or on another monitor, it is still captured, and sharper. Later screenshots (including the automatic ones after actions) keep capturing it until `target: "display"` or another app;
   - with no arguments it decides: a granted frontmost app gets its display (followed onto a secondary monitor); when the frontmost app is not granted (a terminal, the desktop) it captures the front window of a granted app instead of the desktop;
+  - `"Simulator"` resolves by system: Simulator.app when present; from Xcode 27, which has none, Device Hub; with both installed, the one that is running;
   - a click on a window screenshot brings that app to the front first, follows the window if it moved, and is refused (asking for a new screenshot) if the window closed or was resized.
 - **Precision**:
   - a click result names the control that was hit, so a miss is visible immediately;
