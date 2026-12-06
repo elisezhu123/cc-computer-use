@@ -43,7 +43,20 @@ const ENUMERATION_ROOTS = [
   '/System/Applications',
   '/System/Library/CoreServices',
   `${homedir()}/Applications`,
+  // Simulator and the other developer apps live inside Xcode's bundle.
+  '/Applications/Xcode.app/Contents/Developer/Applications',
+  '/Applications/Xcode-beta.app/Contents/Developer/Applications',
 ];
+
+/**
+ * Names people use for apps whose bundle is not where enumeration looks or
+ * whose display name differs, and the bundle ID they mean.
+ */
+const NAME_ALIASES: Readonly<Record<string, string>> = {
+  'simulator': 'com.apple.iphonesimulator',
+  'ios simulator': 'com.apple.iphonesimulator',
+  'iphone simulator': 'com.apple.iphonesimulator',
+};
 
 /**
  * Enumerate installed applications. Timed by the caller (the tool description
@@ -214,6 +227,12 @@ export async function resolveApp(
   const byName = installed.find((a) => a.displayName.toLowerCase() === q);
   if (byName) return byName.bundleId;
 
+  const alias = NAME_ALIASES[q];
+  if (alias) {
+    const known = installed.find((a) => a.bundleId === alias);
+    if (known || (await pathForBundleId(alias)) || (await isRunning(alias))) return alias;
+  }
+
   // Bundle-ID fallback. Reverse-DNS shape only, so a display name that happens
   // to miss above does not turn into a wildcard Spotlight query.
   if (/^[a-z0-9]+(\.[a-z0-9_-]+)+$/i.test(request.trim())) {
@@ -222,6 +241,16 @@ export async function resolveApp(
   }
 
   return null;
+}
+
+/** True when an app with this bundle ID is running (Spotlight may not index it). */
+async function isRunning(bundleId: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('lsappinfo', ['info', '-only', 'pid', bundleId]);
+    return /pid"?\s*=\s*\d+/i.test(stdout);
+  } catch {
+    return false;
+  }
 }
 
 /** Bring an app to the front, launching it if necessary. */
@@ -278,6 +307,8 @@ const DAEMON_SHAPE = /^[a-z][a-z0-9]*$/;
  * token in the tool description.
  */
 const ALWAYS_KEEP_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  // Developer
+  'com.apple.iphonesimulator',
   // Browsers
   'com.apple.Safari', 'com.google.Chrome', 'org.mozilla.firefox',
   'com.microsoft.edgemac', 'company.thebrowser.Browser',
