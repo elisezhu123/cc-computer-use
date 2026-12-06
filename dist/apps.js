@@ -11,6 +11,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
+import { existsSync } from 'node:fs';
 const execFileAsync = promisify(execFile);
 /** Bundle IDs read via `defaults` for a .app path. */
 async function readBundleId(appPath) {
@@ -39,18 +40,37 @@ const ENUMERATION_ROOTS = [
     '/System/Applications',
     '/System/Library/CoreServices',
     `${homedir()}/Applications`,
-    // Simulator and the other developer apps live inside Xcode's bundle.
+    // Simulator, Device Hub and the other developer apps live inside Xcode's
+    // bundle, where Spotlight often does not index.
     '/Applications/Xcode.app/Contents/Developer/Applications',
+    '/Applications/Xcode.app/Contents/Applications',
     '/Applications/Xcode-beta.app/Contents/Developer/Applications',
+    '/Applications/Xcode-beta.app/Contents/Applications',
 ];
+const SIMULATOR_APP = 'com.apple.iphonesimulator';
+/** Xcode 27 has no Simulator.app: simulators are shown in Device Hub. */
+const DEVICE_HUB_APP = 'com.apple.dt.Devices';
 /**
- * Names people use for apps whose bundle is not where enumeration looks or
- * whose display name differs, and the bundle ID they mean.
+ * Names people use for apps whose bundle is not where enumeration looks, or
+ * whose display name differs: the bundle IDs they mean, first present wins.
  */
 const NAME_ALIASES = {
-    'simulator': 'com.apple.iphonesimulator',
-    'ios simulator': 'com.apple.iphonesimulator',
-    'iphone simulator': 'com.apple.iphonesimulator',
+    'simulator': [SIMULATOR_APP, DEVICE_HUB_APP],
+    'ios simulator': [SIMULATOR_APP, DEVICE_HUB_APP],
+    'iphone simulator': [SIMULATOR_APP, DEVICE_HUB_APP],
+    'device hub': [DEVICE_HUB_APP],
+    'devicehub': [DEVICE_HUB_APP],
+};
+/** Where Xcode keeps these apps, for when Spotlight has not indexed them. */
+const KNOWN_PATHS = {
+    [SIMULATOR_APP]: [
+        '/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app',
+        '/Applications/Xcode-beta.app/Contents/Developer/Applications/Simulator.app',
+    ],
+    [DEVICE_HUB_APP]: [
+        '/Applications/Xcode.app/Contents/Applications/DeviceHub.app',
+        '/Applications/Xcode-beta.app/Contents/Applications/DeviceHub.app',
+    ],
 };
 /**
  * Enumerate installed applications. Timed by the caller (the tool description
@@ -215,10 +235,19 @@ export async function resolveApp(request, installed) {
     const byName = installed.find((a) => a.displayName.toLowerCase() === q);
     if (byName)
         return byName.bundleId;
-    const alias = NAME_ALIASES[q];
-    if (alias) {
-        const known = installed.find((a) => a.bundleId === alias);
-        if (known || (await pathForBundleId(alias)) || (await isRunning(alias)))
+    // The system decides: an app already running wins (both may be installed,
+    // e.g. Xcode 26 beside Xcode 27); otherwise the first one present.
+    const aliases = NAME_ALIASES[q] ?? [];
+    for (const alias of aliases) {
+        if (await isRunning(alias))
+            return alias;
+    }
+    for (const alias of aliases) {
+        if (installed.some((a) => a.bundleId === alias))
+            return alias;
+        if ((KNOWN_PATHS[alias] ?? []).some((p) => existsSync(p)))
+            return alias;
+        if (await pathForBundleId(alias))
             return alias;
     }
     // Bundle-ID fallback. Reverse-DNS shape only, so a display name that happens
@@ -291,7 +320,7 @@ const DAEMON_SHAPE = /^[a-z][a-z0-9]*$/;
  */
 const ALWAYS_KEEP_BUNDLE_IDS = new Set([
     // Developer
-    'com.apple.iphonesimulator',
+    'com.apple.iphonesimulator', 'com.apple.dt.Devices',
     // Browsers
     'com.apple.Safari', 'com.google.Chrome', 'org.mozilla.firefox',
     'com.microsoft.edgemac', 'company.thebrowser.Browser',
