@@ -11,7 +11,8 @@
 // "ok[ payload]" or "err message". Requests are handled strictly in order.
 // All coordinates are global logical points with the origin at the top-left
 // of the main display (the CGEvent convention), except `zoom`, whose region
-// is in pixels of the last `shot`.
+// is in pixels of the last `shot` or `wshot`. `windows` lists an app's
+// windows and `wshot` captures one of them on its own.
 
 import AppKit
 import Foundation
@@ -116,6 +117,9 @@ func startCapture(_ f: SCContentFilter, width: Int, height: Int) -> () -> CGImag
     cfg.width = width
     cfg.height = height
     cfg.showsCursor = false
+    // A single-window capture otherwise includes the drop shadow, and the
+    // image would no longer line up with the window's frame.
+    cfg.ignoreShadowsSingleWindow = true
     let done = DispatchSemaphore(value: 0)
     var out: CGImage?
     SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg) { image, _ in
@@ -199,28 +203,15 @@ func nowMs() -> Double { CFAbsoluteTimeGetCurrent() * 1000 }
 var retained: (id: Int, image: CGImage, targetWidth: Int, targetHeight: Int)?
 var nextFrameID = 1
 
-/// Capture the display at tw x th. With a settle window (maxMs > 0), frames
-/// are taken until two in a row match and minMs has passed, or until maxMs;
-/// the last frame taken is the one returned, so no extra capture is spent on
-/// the wait. Each frame is captured together with a full-resolution twin,
-/// which is what `zoom` crops.
+/// Capture `f` at tw x th. With a settle window (maxMs > 0), frames are
+/// taken until two in a row match and minMs has passed, or until maxMs; the
+/// last frame taken is the one returned, so no extra capture is spent on the
+/// wait. Each frame is captured together with a full-resolution twin
+/// (fullW x fullH), which is what `zoom` crops.
 ///
-/// Reply: "ok <frame id> <originX> <originY> <logicalW> <logicalH> <scale>
-/// <base64 png>". The geometry is the display's as of this capture, so the
-/// server can tell when it has moved or changed mode since it was measured.
-func shot(displayID: CGDirectDisplayID, tw: Int, th: Int, minMs: Double, maxMs: Double) -> String {
-    guard activeDisplayIDs().contains(displayID) else {
-        filters[displayID] = nil
-        return "err no such display \(displayID)"
-    }
-    guard let f = filter(for: displayID) else {
-        return "err capture unavailable for display \(displayID) - Screen Recording permission may be missing"
-    }
-    let bounds = CGDisplayBounds(displayID)
-    let scale = scaleFactor(displayID)
-    let fullW = Int((Double(bounds.width) * scale).rounded())
-    let fullH = Int((Double(bounds.height) * scale).rounded())
-
+/// Returns "<frame id> <base64 png>" or nil when the capture failed.
+func settledCapture(_ f: SCContentFilter, tw: Int, th: Int, fullW: Int, fullH: Int,
+                    minMs: Double, maxMs: Double) -> String? {
     func pair() -> (small: CGImage, full: CGImage)? {
         let small = startCapture(f, width: tw, height: th)
         let full = startCapture(f, width: fullW, height: fullH)
@@ -248,15 +239,122 @@ func shot(displayID: CGDirectDisplayID, tw: Int, th: Int, minMs: Double, maxMs: 
         if remaining > 0 { usleep(UInt32(min(SAMPLE_INTERVAL_MS, remaining) * 1000)) }
     }
 
-    guard let result = frame ?? pair() else {
-        filters[displayID] = nil
-        return "err capture failed for display \(displayID) - Screen Recording permission may be missing"
-    }
-    guard let b64 = pngBase64(result.small) else { return "err could not encode the screenshot" }
+    guard let result = frame ?? pair(), let b64 = pngBase64(result.small) else { return nil }
     let id = nextFrameID
     nextFrameID += 1
     retained = (id, result.full, tw, th)
-    return "ok \(id) \(bounds.origin.x) \(bounds.origin.y) \(bounds.width) \(bounds.height) \(scale) \(b64)"
+    return "\(id) \(b64)"
+}
+
+/// Capture the display at tw x th (see settledCapture).
+///
+/// Reply: "ok <frame id> <originX> <originY> <logicalW> <logicalH> <scale>
+/// <base64 png>". The geometry is the display's as of this capture, so the
+/// server can tell when it has moved or changed mode since it was measured.
+func shot(displayID: CGDirectDisplayID, tw: Int, th: Int, minMs: Double, maxMs: Double) -> String {
+    guard activeDisplayIDs().contains(displayID) else {
+        filters[displayID] = nil
+        return "err no such display \(displayID)"
+    }
+    guard let f = filter(for: displayID) else {
+        return "err capture unavailable for display \(displayID) - Screen Recording permission may be missing"
+    }
+    let bounds = CGDisplayBounds(displayID)
+    let scale = scaleFactor(displayID)
+    let fullW = Int((Double(bounds.width) * scale).rounded())
+    let fullH = Int((Double(bounds.height) * scale).rounded())
+    guard let payload = settledCapture(f, tw: tw, th: th, fullW: fullW, fullH: fullH, minMs: minMs, maxMs: maxMs) else {
+        filters[displayID] = nil
+        return "err capture failed for display \(displayID) - Screen Recording permission may be missing"
+    }
+    let parts = payload.split(separator: " ")
+    return "ok \(parts[0]) \(bounds.origin.x) \(bounds.origin.y) \(bounds.width) \(bounds.height) \(scale) \(parts[1])"
+}
+
+// ── Windows ──────────────────────────────────────────────────────────────────
+
+/// Scale of the display under a global point (the window's centre); the main
+/// display's when the point is on none.
+func scaleAt(_ p: CGPoint) -> (scale: Double, display: CGDirectDisplayID) {
+    var id: CGDirectDisplayID = 0
+    var count: UInt32 = 0
+    if CGGetDisplaysWithPoint(p, 1, &id, &count) == .success, count > 0 {
+        return (scaleFactor(id), id)
+    }
+    let main = CGMainDisplayID()
+    return (scaleFactor(main), main)
+}
+
+/// On-screen, normal-layer windows of the given apps, front to back across
+/// all of them. Covered windows are included (a window capture shows them
+/// whole); minimized windows and windows on other Spaces are not.
+///
+/// Reply: JSON [{id, bundleId, pid, title, x, y, w, h, scale, displayId}],
+/// geometry in global logical points.
+func windowsJSON(bundleIDs: [String]) -> String {
+    var pids: [pid_t: String] = [:]
+    for b in bundleIDs {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: b) {
+            pids[app.processIdentifier] = b
+        }
+    }
+    guard !pids.isEmpty,
+          let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { return "[]" }
+    var out: [[String: Any]] = []
+    for w in info {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let bundle = pids[pid],
+              (w[kCGWindowLayer as String] as? Int) == 0,
+              let num = w[kCGWindowNumber as String] as? Int,
+              let bd = w[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bd as CFDictionary),
+              rect.width >= 40, rect.height >= 40 else { continue }
+        if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0 { continue }
+        let s = scaleAt(CGPoint(x: rect.midX, y: rect.midY))
+        out.append([
+            "id": num,
+            "bundleId": bundle,
+            "pid": Int(pid),
+            "title": (w[kCGWindowName as String] as? String) ?? "",
+            "x": Double(rect.origin.x), "y": Double(rect.origin.y),
+            "w": Double(rect.width), "h": Double(rect.height),
+            "scale": s.scale,
+            "displayId": Int(s.display),
+        ])
+    }
+    return jsonString(out)
+}
+
+/// The ScreenCaptureKit window with this CGWindowID, or nil when it is gone.
+func scWindow(_ id: CGWindowID) -> SCWindow? {
+    let done = DispatchSemaphore(value: 0)
+    var found: SCWindow?
+    SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, _ in
+        found = content?.windows.first { $0.windowID == id }
+        done.signal()
+    }
+    if done.wait(timeout: .now() + 5) == .timedOut { return nil }
+    return found
+}
+
+/// Capture one window, on its own: other windows covering it do not show.
+/// The image is exactly the window's frame (no shadow), so it maps onto the
+/// frame's global points the same way a display shot maps onto the display.
+///
+/// Reply: "ok <frame id> <x> <y> <w> <h> <scale> <base64 png>", the window's
+/// frame as of this capture.
+func windowShot(windowID: CGWindowID, tw: Int, th: Int, minMs: Double, maxMs: Double) -> String {
+    guard let win = scWindow(windowID) else { return "err no such window \(windowID)" }
+    let frame = win.frame
+    let scale = scaleAt(CGPoint(x: frame.midX, y: frame.midY)).scale
+    let f = SCContentFilter(desktopIndependentWindow: win)
+    let fullW = max(1, Int((Double(frame.width) * scale).rounded()))
+    let fullH = max(1, Int((Double(frame.height) * scale).rounded()))
+    guard let payload = settledCapture(f, tw: tw, th: th, fullW: fullW, fullH: fullH, minMs: minMs, maxMs: maxMs) else {
+        return "err capture failed for window \(windowID) - Screen Recording permission may be missing"
+    }
+    let parts = payload.split(separator: " ")
+    return "ok \(parts[0]) \(frame.origin.x) \(frame.origin.y) \(frame.width) \(frame.height) \(scale) \(parts[1])"
 }
 
 func zoom(frameID: Int, x0: Int, y0: Int, x1: Int, y1: Int, ow: Int, oh: Int) -> String {
@@ -528,6 +626,17 @@ func handle(_ line: String) {
             reply("err bad shot request: \(line)"); return
         }
         reply(shot(displayID: id, tw: tw, th: th, minMs: minMs, maxMs: maxMs))
+
+    case "windows":
+        guard f.count == 2 else { reply("err bad windows request: \(line)"); return }
+        reply("ok \(windowsJSON(bundleIDs: f[1].split(separator: ",").map(String.init)))")
+
+    case "wshot":
+        guard f.count == 6, let id = UInt32(f[1]), let tw = Int(f[2]), let th = Int(f[3]),
+              let minMs = Double(f[4]), let maxMs = Double(f[5]), tw >= 1, th >= 1 else {
+            reply("err bad wshot request: \(line)"); return
+        }
+        reply(windowShot(windowID: id, tw: tw, th: th, minMs: minMs, maxMs: maxMs))
 
     case "zoom":
         guard f.count == 8, let frameID = Int(f[1]),

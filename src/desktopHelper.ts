@@ -39,8 +39,37 @@ export interface HelperShot {
   };
 }
 
+/** One on-screen window, as the helper's `windows` request lists it. */
+export interface HelperWindow {
+  /** CGWindowID. */
+  id: number;
+  bundleId: string;
+  pid: number;
+  /** Sanitized: window titles are supplied by the app. */
+  title: string;
+  /** Frame in global logical points. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Scale factor of the display under the window's centre. */
+  scale: number;
+  /** CGDirectDisplayID of that display. */
+  displayId: number;
+}
+
 export interface DesktopHelper {
   displays(): Promise<HelperDisplay[]>;
+  /**
+   * On-screen windows of these apps, front to back across all of them.
+   * Covered windows are listed; minimized ones and other Spaces' are not.
+   */
+  windows(bundleIds: readonly string[]): Promise<HelperWindow[]>;
+  /**
+   * One window on its own (windows covering it do not show), at tw x th.
+   * The reply's geometry is the window's frame at the moment of capture.
+   */
+  windowShot(windowId: number, tw: number, th: number, minMs: number, maxMs: number): Promise<HelperShot>;
   cursor(): Promise<{ x: number; y: number }>;
   /** The display at tw x th, taken once the screen settles (0/0: at once). */
   shot(displayId: number, tw: number, th: number, minMs: number, maxMs: number): Promise<HelperShot>;
@@ -110,10 +139,55 @@ function cleanElement(raw: unknown): HitElement | null {
   return out;
 }
 
+/** Reverse-DNS bundle IDs only: they travel in a space-separated request. */
+const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function cleanWindow(raw: unknown): HelperWindow | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const w = raw as Record<string, unknown>;
+  const nums = [w.id, w.pid, w.x, w.y, w.w, w.h, w.scale, w.displayId];
+  if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+  if (typeof w.bundleId !== 'string') return null;
+  return {
+    id: w.id as number,
+    bundleId: w.bundleId,
+    pid: w.pid as number,
+    title: sanitizeLabel(typeof w.title === 'string' ? w.title : ''),
+    x: w.x as number, y: w.y as number, w: w.w as number, h: w.h as number,
+    scale: w.scale as number,
+    displayId: w.displayId as number,
+  };
+}
+
+function parseShotReply(reply: string): HelperShot {
+  const parts = reply.split(' ');
+  const [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor] = parts.slice(0, 6).map(Number);
+  if (parts.length !== 7 || [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor].some((n) => !Number.isFinite(n))) {
+    throw new Error('Desktop helper returned an unparseable screenshot reply.');
+  }
+  return {
+    png: Buffer.from(parts[6]!, 'base64'),
+    frameId: frameId!,
+    geometry: {
+      originX: originX!, originY: originY!,
+      logicalWidth: logicalWidth!, logicalHeight: logicalHeight!, scaleFactor: scaleFactor!,
+    },
+  };
+}
+
 export function createDesktopHelper(t: HelperTransport): DesktopHelper {
   return {
     async displays() {
       return JSON.parse(await t.request('displays')) as HelperDisplay[];
+    },
+    async windows(bundleIds) {
+      const ids = bundleIds.filter((b) => BUNDLE_ID.test(b));
+      if (ids.length === 0) return [];
+      const raw = JSON.parse(await t.request(`windows ${ids.join(',')}`)) as unknown;
+      return Array.isArray(raw) ? raw.map(cleanWindow).filter((w): w is HelperWindow => w !== null) : [];
+    },
+    async windowShot(windowId, tw, th, minMs, maxMs) {
+      return parseShotReply(await t.request(`wshot ${windowId} ${tw} ${th} ${minMs} ${maxMs}`));
     },
     async cursor() {
       const [x, y] = (await t.request('pos')).split(' ').map(Number);
@@ -123,20 +197,7 @@ export function createDesktopHelper(t: HelperTransport): DesktopHelper {
       return { x, y };
     },
     async shot(displayId, tw, th, minMs, maxMs) {
-      const reply = await t.request(`shot ${displayId} ${tw} ${th} ${minMs} ${maxMs}`);
-      const parts = reply.split(' ');
-      const [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor] = parts.slice(0, 6).map(Number);
-      if (parts.length !== 7 || [frameId, originX, originY, logicalWidth, logicalHeight, scaleFactor].some((n) => !Number.isFinite(n))) {
-        throw new Error('Desktop helper returned an unparseable screenshot reply.');
-      }
-      return {
-        png: Buffer.from(parts[6]!, 'base64'),
-        frameId: frameId!,
-        geometry: {
-          originX: originX!, originY: originY!,
-          logicalWidth: logicalWidth!, logicalHeight: logicalHeight!, scaleFactor: scaleFactor!,
-        },
-      };
+      return parseShotReply(await t.request(`shot ${displayId} ${tw} ${th} ${minMs} ${maxMs}`));
     },
     async zoom(frameId, region, ow, oh) {
       try {

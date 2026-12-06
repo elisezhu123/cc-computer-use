@@ -25,6 +25,13 @@ const coordinateTuple = {
 export const FRONTMOST_GATE_DESC =
   'The frontmost application must be in the session allowlist at the time of this call, or this tool returns an error and does nothing.';
 
+const fromZoom = {
+  type: 'boolean',
+  description:
+    'Set true when the coordinate was read from the most recent zoom image instead of the screenshot. ' +
+    'It is mapped back onto the screenshot with the zoom\'s extra precision: zoom in, then click from the zoom, for small targets.',
+};
+
 const clickModifierText = {
   type: 'string',
   description:
@@ -55,6 +62,7 @@ export const BATCH_ACTION_ITEM_SCHEMA = {
     scroll_amount: { type: 'integer', minimum: 0, maximum: 100 },
     duration: { type: 'number', description: 'Seconds (0-100). For hold_key/wait.' },
     repeat: { type: 'integer', minimum: 1, maximum: 100, description: 'For key: repeat count.' },
+    from_zoom: fromZoom,
   },
   required: ['action'],
 } as const;
@@ -100,11 +108,27 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
     {
       name: 'screenshot',
       description:
-        'Take a screenshot of the current display. Returns an error if the allowlist is empty. ' +
-        'The returned image is what all subsequent click coordinates are relative to; the tool result states its pixel dimensions.',
+        'Take a screenshot. Returns an error if the allowlist is empty. ' +
+        'The returned image is what all subsequent click coordinates are relative to; the tool result states its pixel dimensions and what it shows. ' +
+        'By default it captures the display of the frontmost granted app, or - when the frontmost app is not granted (a terminal, the desktop) - only the front window of a granted app. ' +
+        'Pass app to capture just that app\'s window: it is never covered by other windows, works when the app is behind others or on another monitor, ' +
+        'and is sharper, so clicks are more precise. The choice sticks for later screenshots until target: "display" or another app.',
       inputSchema: {
         type: 'object',
         properties: {
+          app: {
+            type: 'string',
+            description: 'Capture only this granted app\'s front window (display name or bundle ID), from now on. E.g. "Simulator".',
+          },
+          window: {
+            type: 'string',
+            description: 'With app: pick the window whose title contains this text, when the app has several.',
+          },
+          target: {
+            type: 'string',
+            enum: ['auto', 'display'],
+            description: '"display": the whole display, from now on (to see menus and popovers outside a window). "auto": back to the default choice.',
+          },
           save_to_disk: {
             type: 'boolean',
             description: 'Save the image to disk so it can be attached to a message for the user. Returns the path. Only set this when you intend to share the image.',
@@ -116,8 +140,9 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
     {
       name: 'zoom',
       description:
-        'Take a higher-resolution screenshot of a region of the last full-screen screenshot. Use this liberally to read small text or fine UI details. ' +
-        'IMPORTANT: coordinates in subsequent click calls always refer to the full-screen screenshot, never the zoomed image. Read-only.',
+        'Take a higher-resolution screenshot of a region of the last screenshot. Use this liberally to read small text or fine UI details, ' +
+        'and before clicking small or tightly packed targets. ' +
+        'Coordinates in click calls refer to the screenshot - unless you pass from_zoom: true with a point read from this zoomed image, which is mapped back precisely. Read-only.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -126,7 +151,7 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
             items: { type: 'integer' },
             minItems: 4,
             maxItems: 4,
-            description: '(x0, y0, x1, y1): rectangle to zoom into, in the coordinate space of the most recent full-screen screenshot. x0,y0 = top-left, x1,y1 = bottom-right.',
+            description: '(x0, y0, x1, y1): rectangle to zoom into, in the coordinate space of the most recent screenshot. x0,y0 = top-left, x1,y1 = bottom-right.',
           },
           save_to_disk: { type: 'boolean', description: 'Save the cropped image to disk and return its path.' },
         },
@@ -152,27 +177,27 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
     {
       name: 'left_click',
       description: `Left-click at the given coordinates. ${FRONTMOST_GATE_DESC}`,
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText, from_zoom: fromZoom }, required: ['coordinate'] },
     },
     {
       name: 'double_click',
       description: `Double-click at the given coordinates. Selects a word in most text editors. ${FRONTMOST_GATE_DESC}`,
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText, from_zoom: fromZoom }, required: ['coordinate'] },
     },
     {
       name: 'triple_click',
       description: `Triple-click at the given coordinates. Selects a line in most text editors. ${FRONTMOST_GATE_DESC}`,
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText, from_zoom: fromZoom }, required: ['coordinate'] },
     },
     {
       name: 'right_click',
       description: `Right-click at the given coordinates. Opens a context menu in most applications. ${FRONTMOST_GATE_DESC}`,
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, text: clickModifierText, from_zoom: fromZoom }, required: ['coordinate'] },
     },
     {
       name: 'mouse_move',
       description: `Move the mouse cursor without clicking. Useful for triggering hover states. ${FRONTMOST_GATE_DESC}`,
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, from_zoom: fromZoom }, required: ['coordinate'] },
     },
     {
       name: 'left_click_drag',
@@ -182,6 +207,7 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
         properties: {
           coordinate: { ...coordinateTuple, description: `(x, y) end point: ${COORD_DESC.x} ${COORD_DESC.y}` },
           start_coordinate: { ...coordinateTuple, description: `(x, y) start point. If omitted, drags from the current cursor position.` },
+          from_zoom: fromZoom,
         },
         required: ['coordinate'],
       },
@@ -238,6 +264,7 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
           coordinate: coordinateTuple,
           scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction to scroll.' },
           scroll_amount: { type: 'integer', minimum: 0, maximum: 100, description: 'Number of scroll ticks.' },
+          from_zoom: fromZoom,
         },
         required: ['coordinate', 'scroll_direction', 'scroll_amount'],
       },
@@ -295,7 +322,7 @@ export function buildComputerUseTools(installedAppNames: readonly string[]): Too
       description:
         `Middle-click (scroll-wheel click) at the given coordinates. ${FRONTMOST_GATE_DESC} ` +
         'Implemented via a synthesized scroll-wheel button event, so it requires the scroll helper to have compiled.',
-      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple }, required: ['coordinate'] },
+      inputSchema: { type: 'object', properties: { coordinate: coordinateTuple, from_zoom: fromZoom }, required: ['coordinate'] },
     },
   ] as Tool[];
 }
