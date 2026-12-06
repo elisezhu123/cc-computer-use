@@ -55,8 +55,13 @@ AI 可以操作 macOS 上的软件和浏览器，也可以在浏览器里玩回�
   - 长文本改为粘贴；
   - `computer_batch` 一次调用执行多步；
   - 点击、输入、按键后自动附上新截图，模型不必再单独截图，每一步少一次来回（`CU_AUTO_SCREENSHOT=0` 关闭）。
+- **截对窗口**：
+  - `screenshot` 传 `app`（如 `"Simulator"`）只截这个应用的窗口：被别的窗口挡住、在另一块屏上都能截到，而且画面更清晰；之后的截图（包括动作后的自动截图）一直截它，直到传 `target: "display"` 或换一个应用；
+  - 不传参数时自动判断：前台应用已授权，就截它所在的那块屏（应用在副屏时自动跟过去）；前台是终端、桌面这类未授权的应用时，改截已授权应用最前面的窗口，不会再截到桌面；
+  - 在窗口截图上点击时，先把这个应用切到前台；窗口挪动过，点击跟着走；窗口被关掉或改了大小，就拒绝点击并要求重新截图。
 - **精度**：
   - 点击结果写明点中的控件，点错了当场就知道；
+  - 小目标先 `zoom` 再点：点击类工具传 `from_zoom: true`，坐标直接读放大图，服务端换算回截图坐标，精度达到亚像素；
   - 点击落在两个控件之间的缝隙时，吸附到 6 个截图像素内最近的可点击控件（`CU_CLICK_SNAP=0` 关闭）；
   - 多显示器：按每块屏的实际原点换算，副屏截图上的点击落在副屏；
   - `zoom` 从全分辨率画面裁剪，小字清晰。
@@ -136,7 +141,7 @@ claude mcp add computer-use-browser -- node /path/to/cc-computer-use/dist/browse
 |------|------|------|
 | 权限 | `request_access` | 申请控制一组应用，可选 `clipboardRead` / `clipboardWrite` / `systemKeyCombos` |
 | | `list_granted_applications` | 查看已授权的应用、授权标志和当前截图尺寸 |
-| 屏幕 | `screenshot` `zoom` | 截图、放大查看某个区域；坐标始终以全屏截图为准 |
+| 屏幕 | `screenshot` `zoom` | 截图（`app` 只截某个应用的窗口）、放大查看某个区域；坐标以最近一次截图为准，传 `from_zoom` 时以放大图为准 |
 | | `switch_display` `cursor_position` | 切换显示器、查询光标位置 |
 | 鼠标 | `left_click` `double_click` `triple_click` `right_click` `middle_click` | 点击，可附带修饰键 |
 | | `mouse_move` `left_click_drag` `left_mouse_down` `left_mouse_up` | 移动、拖拽、分别按下 / 松开 |
@@ -191,7 +196,8 @@ node test-tools.mjs      # 真机冒烟：启动桌面模式并列出工具（�
 | 工具返回 `denied_tier` | 只在 `CU_STRICT_APP_TIERS=1` 时出现，去掉该变量即可 |
 | 浏览器模式：`Could not launch the browser` | 安装 Google Chrome，或设置 `CU_BROWSER_PATH` |
 | 滚动或后台模式报 Swift 编译失败 | `xcode-select --install` |
-| 点击位置有偏差 | 重新截图（坐标以最近一次截图为准）；多显示器时确认 `switch_display` 选对了屏幕 |
+| 截到了桌面或别的应用 | `screenshot` 传 `app` 只截目标应用的窗口 |
+| 点击位置有偏差 | 重新截图（坐标以最近一次截图为准）；用 `app` 截窗口画面更清晰；小目标先 `zoom` 再带 `from_zoom: true` 点击 |
 
 更完整的安装和排查说明见 [INSTALL.md](INSTALL.md)。
 
@@ -256,8 +262,13 @@ See [BACKGROUND.md](BACKGROUND.md) (Chinese) for the background modes and for ru
   - long text is pasted;
   - `computer_batch` runs several steps in one call;
   - clicks, typing and keys return a fresh screenshot, so the model needs no separate screenshot call per step (`CU_AUTO_SCREENSHOT=0` turns this off).
+- **The right window**:
+  - `screenshot` with `app` (e.g. `"Simulator"`) captures only that app's window: covered by other windows or on another monitor, it is still captured, and sharper. Later screenshots (including the automatic ones after actions) keep capturing it until `target: "display"` or another app;
+  - with no arguments it decides: a granted frontmost app gets its display (followed onto a secondary monitor); when the frontmost app is not granted (a terminal, the desktop) it captures the front window of a granted app instead of the desktop;
+  - a click on a window screenshot brings that app to the front first, follows the window if it moved, and is refused (asking for a new screenshot) if the window closed or was resized.
 - **Precision**:
   - a click result names the control that was hit, so a miss is visible immediately;
+  - for small targets, `zoom` and click from it: pass `from_zoom: true` with the point read from the zoom image and it is mapped back with sub-pixel precision;
   - a click that lands in the gap between two controls snaps to the nearest clickable control within 6 screenshot pixels (`CU_CLICK_SNAP=0` turns this off);
   - multiple displays: coordinates are mapped against each display's real origin, so a click on a secondary display's screenshot lands on that display;
   - `zoom` crops the full-resolution frame, so small text is legible.
@@ -338,7 +349,7 @@ More examples (Chinese): [USAGE-EXAMPLES.md](USAGE-EXAMPLES.md).
 |-------|-------|-------|
 | Access | `request_access` | Request a set of apps; optional `clipboardRead` / `clipboardWrite` / `systemKeyCombos` |
 | | `list_granted_applications` | Granted apps, grant flags and current screenshot size |
-| Screen | `screenshot` `zoom` | Capture, or magnify a region; coordinates always refer to the full screenshot |
+| Screen | `screenshot` `zoom` | Capture (`app`: one app's window only), or magnify a region; coordinates refer to the latest screenshot, or to the zoom with `from_zoom` |
 | | `switch_display` `cursor_position` | Choose a monitor; report the cursor position |
 | Mouse | `left_click` `double_click` `triple_click` `right_click` `middle_click` | Optional modifier keys |
 | | `mouse_move` `left_click_drag` `left_mouse_down` `left_mouse_up` | Move, drag, press and release separately |
@@ -391,7 +402,8 @@ node test-tools.mjs      # on-device smoke test: start desktop mode and list too
 | A tool returns `denied_tier` | Only with `CU_STRICT_APP_TIERS=1`; unset it to lift the restriction |
 | Browser mode: `Could not launch the browser` | Install Google Chrome, or set `CU_BROWSER_PATH` |
 | Swift compile error when scrolling or in background mode | `xcode-select --install` |
-| Clicks land off target | Take a fresh screenshot (coordinates refer to the latest one); on multiple monitors check `switch_display` |
+| The screenshot shows the desktop or another app | Pass `app` to `screenshot` to capture only the target app's window |
+| Clicks land off target | Take a fresh screenshot (coordinates refer to the latest one); capture with `app` for a sharper image; for small targets `zoom`, then click with `from_zoom: true` |
 
 Full setup and troubleshooting (Chinese): [INSTALL.md](INSTALL.md).
 
