@@ -87,6 +87,57 @@ export async function capture(display, opts = {}, helper = null, screencapture =
     }
     return { data, dims, savedPath, frameId };
 }
+/** The window being captured closed, was minimized, or left this Space. */
+export class WindowGoneError extends Error {
+    constructor(detail) {
+        super(`${detail} Take a new screenshot before continuing.`);
+        this.name = 'WindowGoneError';
+    }
+}
+/** Target image size for a window of w x h points at this scale. */
+export function windowTargetSize(w, h, scale) {
+    return targetImageSize(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), API_RESIZE_PARAMS);
+}
+/**
+ * Capture one window on its own, at the API's target size for its frame.
+ *
+ * The frame is read from the reply, not trusted from the listing: when the
+ * window was resized between the two, the image is retaken once at the new
+ * size so the image's aspect matches the frame it maps onto.
+ */
+export async function captureWindow(win, helper, opts = {}) {
+    let [tw, th] = windowTargetSize(win.w, win.h, win.scale);
+    const take = async () => {
+        try {
+            return await helper.windowShot(win.id, tw, th, opts.settle?.minMs ?? 0, opts.settle?.maxMs ?? 0);
+        }
+        catch (e) {
+            if (e instanceof Error && /no such window/.test(e.message)) {
+                throw new WindowGoneError(`The window "${win.title || win.bundleId}" is no longer on screen.`);
+            }
+            throw e;
+        }
+    };
+    let shot = await take();
+    const sized = (g) => windowTargetSize(g.logicalWidth, g.logicalHeight, g.scaleFactor);
+    const [nw, nh] = sized(shot.geometry);
+    if (nw !== tw || nh !== th) {
+        [tw, th] = [nw, nh];
+        shot = await take();
+    }
+    let savedPath;
+    if (opts.saveToDiskPath) {
+        await writeFile(opts.saveToDiskPath, shot.png);
+        savedPath = opts.saveToDiskPath;
+    }
+    return {
+        data: shot.png,
+        dims: { targetWidth: tw, targetHeight: th },
+        frameId: shot.frameId,
+        savedPath,
+        geometry: { ...shot.geometry },
+    };
+}
 async function captureWithScreencapture(displayIndex) {
     const raw = await captureRaw(displayIndex);
     try {
